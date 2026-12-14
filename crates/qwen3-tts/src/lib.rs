@@ -1461,7 +1461,12 @@ impl Qwen3TTS {
             return Ok(None);
         }
 
-        let config = config.cloned().unwrap_or_default();
+        let mut config = config.cloned().unwrap_or_default();
+        if let Some(fc_w) = weights.get("speaker_encoder.fc.weight") {
+            if let Ok(dim0) = fc_w.dim(0) {
+                config.enc_dim = dim0;
+            }
+        }
         tracing::info!(
             "Loading speaker encoder (ECAPA-TDNN, enc_dim={}) for voice cloning...",
             config.enc_dim
