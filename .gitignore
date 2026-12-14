@@ -8,7 +8,9 @@ node_modules/
 !Cargo.lock
 !mlx-server/uv.lock
 
-# Data
+# Data & Models
+models/
+logs/
 voice-recorder/data/
 voice-recorder/logs/
 voice-recorder/public/

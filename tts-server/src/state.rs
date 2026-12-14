@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
 use std::time::Instant;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use candle_core::Device;
@@ -13,6 +13,7 @@ use qwen3_tts::{
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::embedding::SerializablePrompt;
+use crate::text_norm;
 
 /// Shared application state accessible from all route handlers.
 ///
@@ -26,6 +27,10 @@ pub struct AppState {
     /// Whether the CustomVoice model follows style instructions (1.7B only).
     /// Cached so `/speakers` never waits on the model lock.
     pub custom_voice_instruct: bool,
+    /// Optional VoiceDesign model serving text-described voices.
+    pub voice_design: Option<StdMutex<Qwen3TTS>>,
+    /// Global pronunciation override dictionary (`original -> homophone`).
+    pub pronunciations: HashMap<String, String>,
     /// Cache of pre-computed voice clone prompts, keyed by embedding file path.
     pub prompt_cache: TokioMutex<HashMap<String, SerializablePrompt>>,
     /// Number of requests currently waiting for the model lock.
@@ -43,9 +48,13 @@ impl AppState {
     ///
     /// `custom_voice_path` is the CustomVoice model for preset speakers;
     /// `None` disables `/speakers` and `/tts-stream`.
+    /// `voice_design_path` is the VoiceDesign model for text-described voices;
+    /// `None` disables `/voice-design` and `/voice-design-stream`.
     pub fn new(
         model_path: &str,
         custom_voice_path: Option<&str>,
+        voice_design_path: Option<&str>,
+        pronunciations_file: Option<&str>,
         device_str: &str,
     ) -> Result<Self> {
         let device = if device_str == "auto" {
@@ -76,7 +85,7 @@ impl AppState {
 
         let custom_voice = match custom_voice_path {
             Some(path) => {
-                let cv = load_model(path, device)?;
+                let cv = load_model(path, device.clone())?;
                 if !cv.supports_preset_speakers() {
                     anyhow::bail!("{} is not a CustomVoice model", path);
                 }
@@ -90,12 +99,44 @@ impl AppState {
             None => None,
         };
 
+        let voice_design = match voice_design_path {
+            Some(path) => {
+                let vd = load_model(path, device)?;
+                if !vd.supports_voice_design() {
+                    anyhow::bail!("{} is not a VoiceDesign model", path);
+                }
+                match vd.synthesize_voice_design(
+                    "warmup",
+                    "A calm neutral voice",
+                    Language::Chinese,
+                    None,
+                ) {
+                    Ok(_) => tracing::info!("VoiceDesign warmup complete"),
+                    Err(e) => tracing::warn!("VoiceDesign warmup failed (non-fatal): {}", e),
+                }
+                tracing::info!("VoiceDesign model ready");
+                Some(StdMutex::new(vd))
+            }
+            None => None,
+        };
+
+        let pronunciations = match pronunciations_file {
+            Some(path) => {
+                let map = text_norm::load_pronunciations_file(Path::new(path))?;
+                tracing::info!(entries = map.len(), path = %path, "Loaded global pronunciations dictionary");
+                map
+            }
+            None => HashMap::new(),
+        };
+
         Ok(Self {
             model: StdMutex::new(model),
             custom_voice_instruct: custom_voice
                 .as_ref()
                 .is_some_and(|cv| cv.lock().unwrap().supports_instruct()),
             custom_voice,
+            voice_design,
+            pronunciations,
             prompt_cache: TokioMutex::new(HashMap::new()),
             queue_size: TokioMutex::new(0),
             started_at: Instant::now(),
@@ -153,12 +194,53 @@ fn warm_up_clone(model: &Qwen3TTS, reference: &AudioBuffer) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a model argument (local path or HuggingFace repo ID like `Qwen/Qwen3-TTS-...`)
+/// to an existing local weights directory if present under `./models/` or `<repo>/models/`.
+fn resolve_local_model_dir(model_path: &str) -> Option<PathBuf> {
+    let direct = Path::new(model_path);
+    if direct.join("model.safetensors").exists() {
+        return Some(direct.to_path_buf());
+    }
+
+    let model_name = model_path.rsplit(['/', '\\']).next()?;
+    if model_name.is_empty() {
+        return None;
+    }
+
+    // 1. ./models/<model_name>
+    let cwd_candidate = PathBuf::from("models").join(model_name);
+    if cwd_candidate.join("model.safetensors").exists() {
+        return Some(cwd_candidate);
+    }
+
+    // 2. <exe>/../../.. (repo root when binary is at target/release/tts-server.exe) -> models/<model_name>
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("models").join(model_name);
+            if candidate.join("model.safetensors").exists() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
 /// Load a model from a local weights directory or a HuggingFace model ID.
 fn load_model(model_path: &str, device: Device) -> Result<Qwen3TTS> {
     tracing::info!("Loading model from: {}", model_path);
-    let model = if Path::new(model_path).join("model.safetensors").exists() {
-        tracing::info!("Loading from local path...");
-        Qwen3TTS::from_pretrained(model_path, device)?
+    let model = if let Some(local_dir) = resolve_local_model_dir(model_path) {
+        if local_dir.as_os_str() != model_path {
+            tracing::info!(
+                "Resolved '{}' to local directory: {}",
+                model_path,
+                local_dir.display()
+            );
+        } else {
+            tracing::info!("Loading from local path...");
+        }
+        let local_str = local_dir.to_string_lossy();
+        Qwen3TTS::from_pretrained(&local_str, device)?
     } else {
         tracing::info!("Downloading model from HuggingFace Hub...");
         let paths = ModelPaths::download(Some(model_path))?;

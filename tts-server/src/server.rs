@@ -63,6 +63,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/clone-stream", post(routes::clone_stream))
         .route("/speakers", get(routes::speakers))
         .route("/tts-stream", post(routes::tts_stream))
+        .route("/voice-design", post(routes::voice_design))
+        .route("/voice-design-stream", post(routes::voice_design_stream))
         .route("/cache/clear", post(routes::clear_cache))
         .with_state(state)
         .layer(cors)

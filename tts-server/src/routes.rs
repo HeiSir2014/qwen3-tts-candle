@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,6 +16,7 @@ use qwen3_tts::{AudioBuffer, Language, Qwen3TTS, Speaker, StreamingSession, Synt
 use crate::embedding::SerializablePrompt;
 use crate::state::AppState;
 use crate::streaming;
+use crate::text_norm;
 
 /// Size of each audio chunk in PCM bytes sent through the streaming protocol.
 /// ~0.8s of 24kHz 16-bit mono audio = 24000 * 2 * 0.8 = 38400 bytes.
@@ -36,7 +39,9 @@ pub struct ExtractEmbeddingResponse {
 
 #[derive(Deserialize)]
 pub struct CloneStreamRequest {
-    pub ref_audio_path: String,
+    /// Reference audio path. Optional when `embedding_path` points to an existing `.bin` file
+    /// (enables fast Emotion Bank switching by `embedding_path` alone).
+    pub ref_audio_path: Option<String>,
     pub ref_text: Option<String>,
     pub text: String,
     pub language: Option<String>,
@@ -44,11 +49,15 @@ pub struct CloneStreamRequest {
     /// Number of codec frames per streaming chunk (default: 10).
     /// Lower = faster TTFB, higher = better throughput.
     pub chunk_frames: Option<usize>,
+    /// Optional per-request pronunciation overrides (`{"原词": "同音读法"}`).
+    pub pronunciations: Option<HashMap<String, String>>,
 }
 
 #[derive(Serialize)]
 pub struct HealthResponse {
     pub model_loaded: bool,
+    pub custom_voice_loaded: bool,
+    pub voice_design_loaded: bool,
     pub backend: String,
     pub cached_prompts: usize,
     pub queue_size: u32,
@@ -90,6 +99,8 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
 
     Json(HealthResponse {
         model_loaded: true,
+        custom_voice_loaded: state.custom_voice.is_some(),
+        voice_design_loaded: state.voice_design.is_some(),
         backend: state.device_label.clone(),
         cached_prompts: cached,
         queue_size: queue,
@@ -219,9 +230,20 @@ pub async fn clone_stream(
         }
     };
 
-    let text = req.text.clone();
+    let text = text_norm::apply_pronunciations(
+        &req.text,
+        &state.pronunciations,
+        req.pronunciations.as_ref(),
+    );
+    if text != req.text {
+        tracing::info!(
+            request_id = %rid,
+            normalized_preview = %truncate_str(&text, 60),
+            "Applied pronunciation overrides"
+        );
+    }
     let options = SynthesisOptions {
-        chunk_frames: req.chunk_frames.unwrap_or(10),
+        chunk_frames: req.chunk_frames.filter(|&n| n > 0).unwrap_or(10),
         ..sampling_options()
     };
     stream_response(
@@ -327,6 +349,8 @@ pub struct TtsStreamRequest {
     pub language: Option<String>,
     /// Style instruction, e.g. "用特别愤怒的语气说" (1.7B CustomVoice only).
     pub instruct: Option<String>,
+    /// Optional per-request pronunciation overrides (`{"原词": "同音读法"}`).
+    pub pronunciations: Option<HashMap<String, String>>,
 }
 
 pub async fn tts_stream(
@@ -366,7 +390,18 @@ pub async fn tts_stream(
         explicit => parse_language(explicit),
     };
 
-    let text = req.text;
+    let text = text_norm::apply_pronunciations(
+        &req.text,
+        &state.pronunciations,
+        req.pronunciations.as_ref(),
+    );
+    if text != req.text {
+        tracing::info!(
+            request_id = %rid,
+            normalized_preview = %truncate_str(&text, 60),
+            "Applied pronunciation overrides"
+        );
+    }
     let instruct = req.instruct.unwrap_or_default();
     stream_response(
         state,
@@ -386,12 +421,222 @@ pub async fn tts_stream(
     )
 }
 
+// ── POST /voice-design & POST /voice-design-stream ──
+
+#[derive(Deserialize)]
+pub struct VoiceDesignRequest {
+    pub text: String,
+    /// Natural language voice description, e.g. "低沉沙哑的中年男性，语速缓慢沉稳"
+    pub instruct: String,
+    pub language: Option<String>,
+    /// Number of codec frames per streaming chunk (default: 10, `/voice-design-stream` only).
+    pub chunk_frames: Option<usize>,
+    /// Optional RNG seed for reproducible voice sampling.
+    pub seed: Option<u64>,
+    /// Optional per-request pronunciation overrides (`{"原词": "同音读法"}`).
+    pub pronunciations: Option<HashMap<String, String>>,
+}
+
+/// Shared validation for `/voice-design` and `/voice-design-stream`.
+fn validate_voice_design(state: &AppState, req: &VoiceDesignRequest) -> Option<Response> {
+    if state.voice_design.is_none() {
+        return Some(error_json(
+            StatusCode::BAD_REQUEST,
+            "VoiceDesign is disabled (start server with --voice-design-model <path>)",
+        ));
+    }
+    if req.text.trim().is_empty() {
+        return Some(error_json(StatusCode::BAD_REQUEST, "text must not be empty"));
+    }
+    if req.instruct.trim().is_empty() {
+        return Some(error_json(
+            StatusCode::BAD_REQUEST,
+            "instruct must not be empty",
+        ));
+    }
+    None
+}
+
+/// Non-streaming VoiceDesign endpoint returning a standard 24kHz 16-bit mono WAV (`audio/wav`).
+pub async fn voice_design(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceDesignRequest>,
+) -> Response {
+    let start = Instant::now();
+    let rid = request_id(&headers);
+    tracing::info!(
+        request_id = %rid,
+        text_len = req.text.len(),
+        text_preview = %truncate_str(&req.text, 50),
+        instruct_preview = %truncate_str(&req.instruct, 60),
+        language = ?req.language,
+        "voice_design_start"
+    );
+
+    if let Some(err_resp) = validate_voice_design(&state, &req) {
+        return err_resp;
+    }
+
+    let language = parse_language(req.language.as_deref());
+    let text = text_norm::apply_pronunciations(
+        &req.text,
+        &state.pronunciations,
+        req.pronunciations.as_ref(),
+    );
+    if text != req.text {
+        tracing::info!(
+            request_id = %rid,
+            normalized_preview = %truncate_str(&text, 60),
+            "Applied pronunciation overrides"
+        );
+    }
+    let instruct = req.instruct;
+    let options = SynthesisOptions {
+        seed: req.seed,
+        ..sampling_options()
+    };
+
+    state.increment_queue().await;
+    let state_clone = Arc::clone(&state);
+    let rid2 = rid.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mutex = state_clone
+            .voice_design
+            .as_ref()
+            .expect("voice design model checked by handler");
+        let model = mutex.lock().unwrap();
+
+        let gen_start = Instant::now();
+        let audio = model.synthesize_voice_design(&text, &instruct, language, Some(options))?;
+        let wav_bytes = encode_wav_bytes(&audio)?;
+
+        let gen_ms = gen_start.elapsed().as_millis() as u64;
+        let audio_ms = (audio.samples.len() as f64 / audio.sample_rate as f64 * 1000.0) as u64;
+        let rtf = if audio_ms > 0 {
+            gen_ms as f64 / audio_ms as f64
+        } else {
+            0.0
+        };
+        tracing::info!(
+            request_id = %rid2,
+            gen_ms = gen_ms,
+            audio_ms = audio_ms,
+            rtf = format!("{:.2}", rtf),
+            samples = audio.samples.len(),
+            "voice_design_generation_complete"
+        );
+        Ok::<Vec<u8>, anyhow::Error>(wav_bytes)
+    })
+    .await;
+    state.decrement_queue().await;
+
+    match result {
+        Ok(Ok(wav_bytes)) => {
+            tracing::info!(
+                request_id = %rid,
+                total_ms = start.elapsed().as_millis() as u64,
+                wav_bytes = wav_bytes.len(),
+                "voice_design_complete"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "audio/wav")
+                .body(Body::from(wav_bytes))
+                .unwrap()
+        }
+        Ok(Err(e)) => {
+            tracing::error!(request_id = %rid, error = %e, "VoiceDesign synthesis failed");
+            error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("VoiceDesign synthesis failed: {}", e),
+            )
+        }
+        Err(e) => {
+            tracing::error!(request_id = %rid, error = %e, "VoiceDesign task panicked");
+            error_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        }
+    }
+}
+
+/// Streaming VoiceDesign endpoint using the shared binary frame protocol.
+pub async fn voice_design_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceDesignRequest>,
+) -> Response {
+    let start = Instant::now();
+    let rid = request_id(&headers);
+    tracing::info!(
+        request_id = %rid,
+        text_len = req.text.len(),
+        text_preview = %truncate_str(&req.text, 50),
+        instruct_preview = %truncate_str(&req.instruct, 60),
+        language = ?req.language,
+        "voice_design_stream_start"
+    );
+
+    if let Some(err_resp) = validate_voice_design(&state, &req) {
+        return err_resp;
+    }
+
+    let language = parse_language(req.language.as_deref());
+    let text = text_norm::apply_pronunciations(
+        &req.text,
+        &state.pronunciations,
+        req.pronunciations.as_ref(),
+    );
+    if text != req.text {
+        tracing::info!(
+            request_id = %rid,
+            normalized_preview = %truncate_str(&text, 60),
+            "Applied pronunciation overrides"
+        );
+    }
+    let instruct = req.instruct;
+    let options = SynthesisOptions {
+        chunk_frames: req.chunk_frames.filter(|&n| n > 0).unwrap_or(10),
+        seed: req.seed,
+        ..sampling_options()
+    };
+
+    stream_response(
+        state,
+        rid,
+        start,
+        "voice_design_stream",
+        ModelKind::VoiceDesign,
+        move |model| model.synthesize_voice_design_streaming(&text, &instruct, language, options),
+    )
+}
+
+/// Encode an `AudioBuffer` into an in-memory 16-bit mono WAV payload.
+fn encode_wav_bytes(audio: &AudioBuffer) -> anyhow::Result<Vec<u8>> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: audio.sample_rate as u32,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut cursor = Cursor::new(Vec::with_capacity(44 + audio.samples.len() * 2));
+    {
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
+        for &s in &audio.samples {
+            let clamped = s.max(-1.0).min(1.0);
+            writer.write_sample((clamped * 32767.0) as i16)?;
+        }
+        writer.finalize()?;
+    }
+    Ok(cursor.into_inner())
+}
+
 // ── Streaming generation ──
 
 #[derive(Clone, Copy)]
 enum ModelKind {
     Base,
     CustomVoice,
+    VoiceDesign,
 }
 
 /// Sampling parameters shared by all streaming endpoints.
@@ -436,6 +681,10 @@ where
                     .custom_voice
                     .as_ref()
                     .expect("custom voice model checked by handler"),
+                ModelKind::VoiceDesign => state_for_blocking
+                    .voice_design
+                    .as_ref()
+                    .expect("voice design model checked by handler"),
             };
             let model = mutex.lock().unwrap();
 
@@ -577,14 +826,24 @@ async fn resolve_prompt_data(
     }
 
     // 3. Extract from reference audio
+    let ref_audio_path = req
+        .ref_audio_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "ref_audio_path is required when embedding_path is missing or does not exist"
+            )
+        })?
+        .to_string();
+
     tracing::info!(
         request_id = %request_id,
         source = "extract",
-        ref_audio = %req.ref_audio_path,
+        ref_audio = %ref_audio_path,
         "Extracting prompt from audio..."
     );
 
-    let ref_audio_path = req.ref_audio_path.clone();
     let ref_text_owned = req.ref_text.clone();
     let state_clone = Arc::clone(state);
 
