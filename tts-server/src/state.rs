@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::time::Instant;
 
 use std::path::{Path, PathBuf};
@@ -20,15 +20,23 @@ use crate::text_norm;
 /// The model uses a std::sync::Mutex because inference is CPU/GPU-bound
 /// and must be held across blocking operations (spawn_blocking).
 pub struct AppState {
-    /// The loaded TTS model. Uses std Mutex so it can be locked from blocking contexts.
-    pub model: StdMutex<Qwen3TTS>,
-    /// Optional CustomVoice model serving the preset speakers.
-    pub custom_voice: Option<StdMutex<Qwen3TTS>>,
+    /// Base / VoiceClone model slot (loaded eagerly or lazily on first request).
+    pub model: StdMutex<Option<Qwen3TTS>>,
+    /// Configured Base model path.
+    pub model_path: String,
+    /// Optional CustomVoice model slot serving the preset speakers.
+    pub custom_voice: StdMutex<Option<Qwen3TTS>>,
+    /// Configured CustomVoice model path (`None` disables `/speakers` and `/tts-stream`).
+    pub custom_voice_path: Option<String>,
     /// Whether the CustomVoice model follows style instructions (1.7B only).
     /// Cached so `/speakers` never waits on the model lock.
     pub custom_voice_instruct: bool,
-    /// Optional VoiceDesign model serving text-described voices.
-    pub voice_design: Option<StdMutex<Qwen3TTS>>,
+    /// Optional VoiceDesign model slot serving text-described voices.
+    pub voice_design: StdMutex<Option<Qwen3TTS>>,
+    /// Configured VoiceDesign model path (`None` disables `/voice-design*`).
+    pub voice_design_path: Option<String>,
+    /// Compute device shared by lazily loaded models.
+    pub device: Device,
     /// Global pronunciation override dictionary (`original -> homophone`).
     pub pronunciations: HashMap<String, String>,
     /// Cache of pre-computed voice clone prompts, keyed by embedding file path.
@@ -44,18 +52,15 @@ pub struct AppState {
 const MAX_CACHE_SIZE: usize = 50;
 
 impl AppState {
-    /// Load the model(s) and create a new AppState.
-    ///
-    /// `custom_voice_path` is the CustomVoice model for preset speakers;
-    /// `None` disables `/speakers` and `/tts-stream`.
-    /// `voice_design_path` is the VoiceDesign model for text-described voices;
-    /// `None` disables `/voice-design` and `/voice-design-stream`.
+    /// Create a new AppState. When `lazy` is `true`, no model weights are loaded at startup;
+    /// each model slot is loaded on-demand on the first request that needs it.
     pub fn new(
         model_path: &str,
         custom_voice_path: Option<&str>,
         voice_design_path: Option<&str>,
         pronunciations_file: Option<&str>,
         device_str: &str,
+        lazy: bool,
     ) -> Result<Self> {
         let device = if device_str == "auto" {
             auto_device()?
@@ -64,7 +69,39 @@ impl AppState {
         };
 
         let label = device_info(&device);
-        tracing::info!("Device: {}", label);
+        tracing::info!("Device: {} (lazy={})", label, lazy);
+
+        let pronunciations = match pronunciations_file {
+            Some(path) => {
+                let map = text_norm::load_pronunciations_file(Path::new(path))?;
+                tracing::info!(entries = map.len(), path = %path, "Loaded global pronunciations dictionary");
+                map
+            }
+            None => HashMap::new(),
+        };
+
+        if lazy {
+            let custom_voice_instruct = custom_voice_path
+                .is_some_and(|p| p.to_ascii_lowercase().contains("1.7b"));
+            tracing::info!(
+                "Lazy mode enabled: models will load on-demand on first request (0 VRAM used at startup)"
+            );
+            return Ok(Self {
+                model: StdMutex::new(None),
+                model_path: model_path.to_string(),
+                custom_voice: StdMutex::new(None),
+                custom_voice_path: custom_voice_path.map(str::to_string),
+                custom_voice_instruct,
+                voice_design: StdMutex::new(None),
+                voice_design_path: voice_design_path.map(str::to_string),
+                device,
+                pronunciations,
+                prompt_cache: TokioMutex::new(HashMap::new()),
+                queue_size: TokioMutex::new(0),
+                started_at: Instant::now(),
+                device_label: label,
+            });
+        }
 
         let model = load_model(model_path, device.clone())?;
         // Warmup: run a short synthesis to JIT-compile Metal/CUDA kernels
@@ -94,14 +131,14 @@ impl AppState {
                     Err(e) => tracing::warn!("CustomVoice warmup failed (non-fatal): {}", e),
                 }
                 tracing::info!(instruct = cv.supports_instruct(), "CustomVoice model ready");
-                Some(StdMutex::new(cv))
+                Some(cv)
             }
             None => None,
         };
 
         let voice_design = match voice_design_path {
             Some(path) => {
-                let vd = load_model(path, device)?;
+                let vd = load_model(path, device.clone())?;
                 if !vd.supports_voice_design() {
                     anyhow::bail!("{} is not a VoiceDesign model", path);
                 }
@@ -115,33 +152,95 @@ impl AppState {
                     Err(e) => tracing::warn!("VoiceDesign warmup failed (non-fatal): {}", e),
                 }
                 tracing::info!("VoiceDesign model ready");
-                Some(StdMutex::new(vd))
+                Some(vd)
             }
             None => None,
         };
 
-        let pronunciations = match pronunciations_file {
-            Some(path) => {
-                let map = text_norm::load_pronunciations_file(Path::new(path))?;
-                tracing::info!(entries = map.len(), path = %path, "Loaded global pronunciations dictionary");
-                map
-            }
-            None => HashMap::new(),
-        };
+        let custom_voice_instruct = custom_voice.as_ref().is_some_and(|cv| cv.supports_instruct());
 
         Ok(Self {
-            model: StdMutex::new(model),
-            custom_voice_instruct: custom_voice
-                .as_ref()
-                .is_some_and(|cv| cv.lock().unwrap().supports_instruct()),
-            custom_voice,
-            voice_design,
+            model: StdMutex::new(Some(model)),
+            model_path: model_path.to_string(),
+            custom_voice: StdMutex::new(custom_voice),
+            custom_voice_path: custom_voice_path.map(str::to_string),
+            custom_voice_instruct,
+            voice_design: StdMutex::new(voice_design),
+            voice_design_path: voice_design_path.map(str::to_string),
+            device,
             pronunciations,
             prompt_cache: TokioMutex::new(HashMap::new()),
             queue_size: TokioMutex::new(0),
             started_at: Instant::now(),
             device_label: label,
         })
+    }
+
+    pub fn is_base_loaded(&self) -> bool {
+        self.model.try_lock().map(|g| g.is_some()).unwrap_or(true)
+    }
+
+    pub fn is_custom_voice_enabled(&self) -> bool {
+        self.custom_voice_path.is_some()
+    }
+
+    pub fn is_custom_voice_loaded(&self) -> bool {
+        self.custom_voice.try_lock().map(|g| g.is_some()).unwrap_or(true)
+    }
+
+    pub fn is_voice_design_enabled(&self) -> bool {
+        self.voice_design_path.is_some()
+    }
+
+    pub fn is_voice_design_loaded(&self) -> bool {
+        self.voice_design.try_lock().map(|g| g.is_some()).unwrap_or(true)
+    }
+
+    /// Lock and lazily load the Base / VoiceClone model on first use.
+    pub fn lock_base_model(&self) -> Result<MutexGuard<'_, Option<Qwen3TTS>>> {
+        let mut guard = self.model.lock().unwrap();
+        if guard.is_none() {
+            tracing::info!(path = %self.model_path, "Lazy-loading Base model on first request...");
+            let m = load_model(&self.model_path, self.device.clone())?;
+            *guard = Some(m);
+        }
+        Ok(guard)
+    }
+
+    /// Lock and lazily load the CustomVoice model on first use.
+    pub fn lock_custom_voice(&self) -> Result<MutexGuard<'_, Option<Qwen3TTS>>> {
+        let path = self
+            .custom_voice_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Preset voices are disabled (no CustomVoice model configured)"))?;
+        let mut guard = self.custom_voice.lock().unwrap();
+        if guard.is_none() {
+            tracing::info!(path = %path, "Lazy-loading CustomVoice model on first request...");
+            let cv = load_model(path, self.device.clone())?;
+            if !cv.supports_preset_speakers() {
+                anyhow::bail!("{} is not a CustomVoice model", path);
+            }
+            *guard = Some(cv);
+        }
+        Ok(guard)
+    }
+
+    /// Lock and lazily load the VoiceDesign model on first use.
+    pub fn lock_voice_design(&self) -> Result<MutexGuard<'_, Option<Qwen3TTS>>> {
+        let path = self
+            .voice_design_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("VoiceDesign is disabled (start server with --voice-design-model <path>)"))?;
+        let mut guard = self.voice_design.lock().unwrap();
+        if guard.is_none() {
+            tracing::info!(path = %path, "Lazy-loading VoiceDesign model on first request...");
+            let vd = load_model(path, self.device.clone())?;
+            if !vd.supports_voice_design() {
+                anyhow::bail!("{} is not a VoiceDesign model", path);
+            }
+            *guard = Some(vd);
+        }
+        Ok(guard)
     }
 
     /// Insert a prompt into the cache, evicting oldest if at capacity.

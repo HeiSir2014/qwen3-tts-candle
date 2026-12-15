@@ -98,9 +98,9 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
     let queue = state.get_queue_size().await;
 
     Json(HealthResponse {
-        model_loaded: true,
-        custom_voice_loaded: state.custom_voice.is_some(),
-        voice_design_loaded: state.voice_design.is_some(),
+        model_loaded: state.is_base_loaded(),
+        custom_voice_loaded: state.is_custom_voice_loaded(),
+        voice_design_loaded: state.is_voice_design_loaded(),
         backend: state.device_label.clone(),
         cached_prompts: cached,
         queue_size: queue,
@@ -145,7 +145,8 @@ pub async fn extract_embedding(
     let state_clone = Arc::clone(&state);
     let rid2 = rid.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let model = state_clone.model.lock().unwrap();
+        let guard = state_clone.lock_base_model()?;
+        let model = guard.as_ref().expect("base model loaded");
         let ref_text = ref_text_owned.as_deref().filter(|s| !s.trim().is_empty());
         tracing::info!(request_id = %rid2, "Extracting voice clone prompt...");
         let prompt = model.create_voice_clone_prompt(&ref_audio, ref_text)?;
@@ -324,7 +325,7 @@ pub struct SpeakerInfo {
 }
 
 pub async fn speakers(State(state): State<Arc<AppState>>) -> Json<Vec<SpeakerInfo>> {
-    if state.custom_voice.is_none() {
+    if !state.is_custom_voice_enabled() {
         return Json(Vec::new());
     }
     Json(
@@ -368,7 +369,7 @@ pub async fn tts_stream(
         "tts_stream_start"
     );
 
-    if state.custom_voice.is_none() {
+    if !state.is_custom_voice_enabled() {
         return error_json(
             StatusCode::BAD_REQUEST,
             "Preset voices are disabled (no CustomVoice model loaded)",
@@ -439,7 +440,7 @@ pub struct VoiceDesignRequest {
 
 /// Shared validation for `/voice-design` and `/voice-design-stream`.
 fn validate_voice_design(state: &AppState, req: &VoiceDesignRequest) -> Option<Response> {
-    if state.voice_design.is_none() {
+    if !state.is_voice_design_enabled() {
         return Some(error_json(
             StatusCode::BAD_REQUEST,
             "VoiceDesign is disabled (start server with --voice-design-model <path>)",
@@ -501,11 +502,8 @@ pub async fn voice_design(
     let state_clone = Arc::clone(&state);
     let rid2 = rid.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let mutex = state_clone
-            .voice_design
-            .as_ref()
-            .expect("voice design model checked by handler");
-        let model = mutex.lock().unwrap();
+        let guard = state_clone.lock_voice_design()?;
+        let model = guard.as_ref().expect("voice design model loaded");
 
         let gen_start = Instant::now();
         let audio = model.synthesize_voice_design(&text, &instruct, language, Some(options))?;
@@ -674,19 +672,24 @@ where
         let rid2 = rid.clone();
         let state_for_blocking = Arc::clone(&state);
         let result = tokio::task::spawn_blocking(move || {
-            // Lock the model for the duration of generation
-            let mutex = match kind {
-                ModelKind::Base => &state_for_blocking.model,
-                ModelKind::CustomVoice => state_for_blocking
-                    .custom_voice
-                    .as_ref()
-                    .expect("custom voice model checked by handler"),
-                ModelKind::VoiceDesign => state_for_blocking
-                    .voice_design
-                    .as_ref()
-                    .expect("voice design model checked by handler"),
+            // Lock (and lazily load if needed) the model for the duration of generation
+            let guard = match kind {
+                ModelKind::Base => state_for_blocking.lock_base_model(),
+                ModelKind::CustomVoice => state_for_blocking.lock_custom_voice(),
+                ModelKind::VoiceDesign => state_for_blocking.lock_voice_design(),
             };
-            let model = mutex.lock().unwrap();
+            let guard = match guard {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::error!(request_id = %rid2, error = %e, "Failed to load TTS model");
+                    let _ = tx2.blocking_send(Ok(streaming::build_error_frame(&format!(
+                        "Failed to load TTS model: {}",
+                        e
+                    ))));
+                    return Err(e);
+                }
+            };
+            let model = guard.as_ref().expect("model loaded");
 
             tracing::info!(request_id = %rid2, "Generation starting...");
             let gen_start = Instant::now();
@@ -850,7 +853,8 @@ async fn resolve_prompt_data(
     let serializable = tokio::task::spawn_blocking(move || {
         let ref_audio = AudioBuffer::load(&ref_audio_path)?;
         let ref_text = ref_text_owned.as_deref().filter(|s| !s.trim().is_empty());
-        let model = state_clone.model.lock().unwrap();
+        let guard = state_clone.lock_base_model()?;
+        let model = guard.as_ref().expect("base model loaded");
         let prompt = model.create_voice_clone_prompt(&ref_audio, ref_text)?;
         SerializablePrompt::from_prompt(&prompt, ref_text)
     })

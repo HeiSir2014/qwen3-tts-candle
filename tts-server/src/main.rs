@@ -44,6 +44,10 @@ struct Args {
     /// Log directory for file output (default: ./logs).
     #[arg(long, default_value = "logs")]
     log_dir: String,
+
+    /// Eagerly load all configured models at startup instead of on-demand lazy loading.
+    #[arg(long, default_value_t = false)]
+    eager: bool,
 }
 
 #[tokio::main]
@@ -84,16 +88,18 @@ async fn main() -> anyhow::Result<()> {
         voice_design_model = %args.voice_design_model,
         device = %args.device,
         port = args.port,
-        log_dir = %args.log_dir
+        log_dir = %args.log_dir,
+        lazy = !args.eager
     );
 
-    // Load model (this can take a while)
+    // Load models lazily on first request by default (or eagerly when --eager is set)
     let state = Arc::new(state::AppState::new(
         &args.model_path,
         Some(args.custom_voice_model.as_str()).filter(|p| !p.is_empty()),
         Some(args.voice_design_model.as_str()).filter(|p| !p.is_empty()),
         Some(args.pronunciations_file.as_str()).filter(|p| !p.is_empty()),
         &args.device,
+        !args.eager,
     )?);
 
     // Build router
